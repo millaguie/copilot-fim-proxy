@@ -29,6 +29,9 @@ MAX_PREFIX = int(os.environ.get("MAX_PREFIX_CHARS", "3000"))
 MAX_SUFFIX = int(os.environ.get("MAX_SUFFIX_CHARS", "800"))
 # After a backend fails to connect, skip it for this long so we don't wait on every keystroke.
 SKIP_SECONDS = int(os.environ.get("SKIP_SECONDS", "60"))
+# Wait this long before going upstream: if another keystroke arrives meanwhile, this request
+# is never sent. llama-server finishes reading a prompt even after the client goes away.
+DEBOUNCE = float(os.environ.get("DEBOUNCE_SECONDS", "0.2"))
 
 
 def backend(n):
@@ -38,6 +41,8 @@ def backend(n):
     return {"name": os.environ.get(f"NAME{n}", url), "url": url, "model": os.environ[f"MODEL{n}"],
             "key": os.environ.get(f"KEY{n}", ""),
             "connect_timeout": float(os.environ.get(f"CONNECT_TIMEOUT{n}", "1.5")),
+            # fim: a base model with FIM tokens. chat: an instruct model asked for the gap.
+            "mode": os.environ.get(f"MODE{n}", "fim"),
             "down_until": 0.0}
 
 
@@ -183,7 +188,50 @@ class LoopGuard:
         return ("\n" if self.newline_owed else "") + rest
 
 
-def open_upstream(body, seq):
+# Chat models (Qwen3 and later) are not trained on FIM tokens: they return nothing.
+# Asked in plain words, a big one fills the gap well and fast.
+CHAT_SYSTEM = os.environ.get("CHAT_SYSTEM") or (
+    "You are a code and text editor autocomplete. The user message is a document with a "
+    "<CURSOR> mark. Reply with ONLY the text to insert at <CURSOR>, so that it joins what comes "
+    "before and after it: usually the rest of the line or sentence, at most 12 words or one line "
+    "of code. If the cursor is in the middle of a word, finish the word. Start with a space if "
+    "one is needed. Write in the language of the document. No quotes, no explanations, never "
+    "repeat text that is already there. If nothing is missing, reply with nothing.")
+CURSOR = "<CURSOR>"
+
+
+def chat_body(prefix, suffix, max_tokens):
+    return {"messages": [{"role": "system", "content": CHAT_SYSTEM},
+                         {"role": "user", "content": prefix + CURSOR + suffix}],
+            "max_tokens": max_tokens, "temperature": 0, "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False}}
+
+
+def clean_chat(text, prefix, suffix, stops):
+    """Turn the chat answer into the exact text to insert at the cursor."""
+    text = text.replace(CURSOR, "")
+    if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'`":
+        text = text[1:-1]
+    # Drop what the model repeats from either side of the cursor.
+    for n in range(min(len(text), len(prefix)), 3, -1):
+        if text.startswith(prefix[-n:]):
+            text = text[n:]
+            break
+    for n in range(min(len(text), len(suffix)), 3, -1):
+        if text.endswith(suffix[:n]):
+            text = text[:-n]
+            break
+    if prefix[-1:].isspace():
+        text = text.lstrip(" \t")
+    if suffix[:1].isspace() or not suffix:
+        text = text.rstrip(" \t")
+    for s in stops or []:
+        if s and s in text:
+            text = text[:text.index(s)]
+    return text
+
+
+def open_upstream(make_body, seq):
     """Return (backend, response, connection) from the first backend that answers."""
     now = time.monotonic()
     candidates = [b for b in BACKENDS if b["down_until"] <= now] or BACKENDS
@@ -205,7 +253,7 @@ def open_upstream(body, seq):
                 if CURRENT["seq"] != seq:
                     raise Superseded()
                 CURRENT["conn"] = conn
-            conn.request("POST", u.path or "/", json.dumps({**body, "model": b["model"]}).encode(), headers)
+            conn.request("POST", u.path or "/", json.dumps({**make_body(b), "model": b["model"]}).encode(), headers)
             resp = conn.getresponse()
             if resp.status >= 400:
                 raise UpstreamError(resp.status, resp.read())  # the backend answered; its error is the answer
@@ -255,19 +303,26 @@ class Handler(BaseHTTPRequestHandler):
         stream = bool(req.get("stream"))
         prefix = trim_prefix(req.get("prompt", ""))
         suffix = trim_suffix(req.get("suffix", ""))
-        body = {
+        max_tokens = min(int(req.get("max_tokens") or MAX_TOKENS), MAX_TOKENS)
+        fim = {
             "prompt": f"<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>",
-            "max_tokens": min(int(req.get("max_tokens") or MAX_TOKENS), MAX_TOKENS),
+            "max_tokens": max_tokens,
             "temperature": req.get("temperature", 0.1),
             "top_p": req.get("top_p", 1),
             "n": 1,
             "stop": stops_for(req.get("stop")),
             "stream": stream,
         }
+
+        def make_body(b):
+            return chat_body(prefix, suffix, max_tokens) if b["mode"] == "chat" else fim
         t0 = time.monotonic()
         seq = take_turn()
+        time.sleep(DEBOUNCE)
         try:
-            b, resp, conn = open_upstream(body, seq)
+            if CURRENT["seq"] != seq:
+                raise Superseded()
+            b, resp, conn = open_upstream(make_body, seq)
         except Superseded:
             log.info("superseded after %.2fs", time.monotonic() - t0)
             self.close_connection = True
@@ -283,7 +338,10 @@ class Handler(BaseHTTPRequestHandler):
                  len(req.get("prompt", "")), len(prefix), len(req.get("suffix", "")), len(suffix),
                  json.dumps(req.get("stop")), time.monotonic() - t0)
         try:
-            self._relay(resp, stream)
+            if b["mode"] == "chat":
+                self._relay_chat(resp, stream, prefix, suffix, req.get("stop"))
+            else:
+                self._relay(resp, stream)
         except (BrokenPipeError, ConnectionResetError):
             pass  # Copilot cancels requests while you keep typing
         except (OSError, http.client.HTTPException, ValueError):
@@ -292,6 +350,27 @@ class Handler(BaseHTTPRequestHandler):
             # a newer request closed this one
         finally:
             end_turn(seq, conn)
+
+    def _relay_chat(self, resp, stream, prefix, suffix, stops):
+        with resp:
+            d = json.loads(resp.read())
+        msg = ((d.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        text = clean_chat(msg, prefix, suffix, stops)
+        log.debug("chat %r -> %r", msg, text)
+        choice = {"index": 0, "text": text, "finish_reason": "stop", "logprobs": None}
+        out = {"id": d.get("id", ""), "object": "text_completion", "created": int(time.time()),
+               "model": d.get("model", ""), "choices": [choice]}
+        if not stream:
+            self._reply(200, json.dumps(out).encode())
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        self.wfile.write(b"data: " + json.dumps(out).encode() + b"\n\ndata: [DONE]\n\n")
+        self.wfile.flush()
 
     def _relay(self, resp, stream):
         with resp:
