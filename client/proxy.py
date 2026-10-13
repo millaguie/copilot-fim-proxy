@@ -43,6 +43,8 @@ def backend(n):
             "connect_timeout": float(os.environ.get(f"CONNECT_TIMEOUT{n}", "1.5")),
             # fim: a base model with FIM tokens. chat: an instruct model asked for the gap.
             "mode": os.environ.get(f"MODE{n}", "fim"),
+            # A fast backend can afford longer completions than a slow local one.
+            "max_tokens": int(os.environ.get(f"MAX_TOKENS{n}", MAX_TOKENS)),
             "down_until": 0.0}
 
 
@@ -193,10 +195,12 @@ class LoopGuard:
 CHAT_SYSTEM = os.environ.get("CHAT_SYSTEM") or (
     "You are a code and text editor autocomplete. The user message is a document with a "
     "<CURSOR> mark. Reply with ONLY the text to insert at <CURSOR>, so that it joins what comes "
-    "before and after it: usually the rest of the line or sentence, at most 12 words or one line "
-    "of code. If the cursor is in the middle of a word, finish the word. Start with a space if "
-    "one is needed. Write in the language of the document. No quotes, no explanations, never "
-    "repeat text that is already there. If nothing is missing, reply with nothing.")
+    "before and after it. In prose, finish the sentence; if the text after the cursor does not "
+    "already continue it, you may write one or two more sentences in the same style (at most "
+    "about 50 words). In code, finish the statement or write up to 6 lines. If the cursor is in "
+    "the middle of a word, finish the word. Start with a space if one is needed. Write in the "
+    "language of the document. No quotes, no explanations, never repeat text that is already "
+    "there. If nothing is missing, reply with nothing.")
 CURSOR = "<CURSOR>"
 
 
@@ -303,10 +307,9 @@ class Handler(BaseHTTPRequestHandler):
         stream = bool(req.get("stream"))
         prefix = trim_prefix(req.get("prompt", ""))
         suffix = trim_suffix(req.get("suffix", ""))
-        max_tokens = min(int(req.get("max_tokens") or MAX_TOKENS), MAX_TOKENS)
+        asked = int(req.get("max_tokens") or MAX_TOKENS)
         fim = {
             "prompt": f"<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>",
-            "max_tokens": max_tokens,
             "temperature": req.get("temperature", 0.1),
             "top_p": req.get("top_p", 1),
             "n": 1,
@@ -315,7 +318,8 @@ class Handler(BaseHTTPRequestHandler):
         }
 
         def make_body(b):
-            return chat_body(prefix, suffix, max_tokens) if b["mode"] == "chat" else fim
+            n = min(asked, b["max_tokens"])
+            return chat_body(prefix, suffix, n) if b["mode"] == "chat" else {**fim, "max_tokens": n}
         t0 = time.monotonic()
         seq = take_turn()
         time.sleep(DEBOUNCE)
