@@ -8,6 +8,7 @@ GitHub token. The models want one FIM prompt (and the upstream, its own key).
 Backends are tried in order: typically a big model on a LAN server (UPSTREAM1),
 then a small local one (UPSTREAM2) for when the server is out of reach.
 """
+import http.client
 import json
 import logging
 import os
@@ -16,9 +17,7 @@ import socket
 import ssl
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Extra CA for an upstream with a private certificate; empty uses the system store.
@@ -44,6 +43,42 @@ def backend(n):
 
 BACKENDS = [b for b in (backend(1), backend(2)) if b]
 LOCK = threading.Lock()
+
+# Only the newest request matters. Copilot drops the older ones while you type, but the
+# upstream still runs them: llama-server with one slot queues them, and on a slow model the
+# queue grows until every answer arrives too late. A new request closes the previous
+# upstream connection, and the server cancels that task.
+CURRENT = {"seq": 0, "conn": None}
+
+
+class Superseded(Exception):
+    pass
+
+
+class UpstreamError(Exception):
+    def __init__(self, code, body):
+        super().__init__(code)
+        self.code, self.body = code, body
+
+
+def take_turn():
+    with LOCK:
+        CURRENT["seq"] += 1
+        old, CURRENT["conn"] = CURRENT["conn"], None
+        seq = CURRENT["seq"]
+    if old is not None:
+        try:
+            old.sock and old.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    return seq
+
+
+def end_turn(seq, conn):
+    with LOCK:
+        if CURRENT["seq"] == seq and CURRENT["conn"] is conn:
+            CURRENT["conn"] = None
+    conn.close()
 
 # vLLM rejects more than 4 stop strings, and the gateway then retries WITHOUT any stop,
 # so "\n" stopped working. Copilot's own stops go first; the model ends on <|endoftext|> anyway.
@@ -148,8 +183,8 @@ class LoopGuard:
         return ("\n" if self.newline_owed else "") + rest
 
 
-def open_upstream(body):
-    """Return (backend, response) from the first backend that answers, or raise the last error."""
+def open_upstream(body, seq):
+    """Return (backend, response, connection) from the first backend that answers."""
     now = time.monotonic()
     candidates = [b for b in BACKENDS if b["down_until"] <= now] or BACKENDS
     err = None
@@ -157,22 +192,35 @@ def open_upstream(body):
         headers = {"Content-Type": "application/json"}
         if b["key"]:
             headers["Authorization"] = f"Bearer {b['key']}"
-        req = urllib.request.Request(b["url"], json.dumps({**body, "model": b["model"]}).encode(), headers)
+        u = urllib.parse.urlsplit(b["url"])
+        # Fail fast when the host is unreachable (away from home), but give the model time.
+        if u.scheme == "https":
+            conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=b["connect_timeout"], context=CTX)
+        else:
+            conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=b["connect_timeout"])
         try:
-            # Fail fast when the host is unreachable (away from home), but give the model time.
-            u = urllib.parse.urlsplit(b["url"])
-            socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)),
-                                     timeout=b["connect_timeout"]).close()
-            resp = urllib.request.urlopen(req, timeout=30,
-                                          context=CTX if b["url"].startswith("https") else None)
+            conn.connect()
+            conn.sock.settimeout(30)
+            with LOCK:
+                if CURRENT["seq"] != seq:
+                    raise Superseded()
+                CURRENT["conn"] = conn
+            conn.request("POST", u.path or "/", json.dumps({**body, "model": b["model"]}).encode(), headers)
+            resp = conn.getresponse()
+            if resp.status >= 400:
+                raise UpstreamError(resp.status, resp.read())  # the backend answered; its error is the answer
             if b["down_until"]:
                 log.info("%s is back", b["name"])
                 with LOCK:
                     b["down_until"] = 0.0
-            return b, resp
-        except urllib.error.HTTPError:
-            raise  # the backend answered; its error is the answer
+            return b, resp, conn
+        except (Superseded, UpstreamError):
+            conn.close()
+            raise
         except Exception as e:
+            conn.close()
+            if CURRENT["seq"] != seq:
+                raise Superseded()
             log.warning("%s unreachable (%s), skipping it for %ds", b["name"], e, SKIP_SECONDS)
             with LOCK:
                 b["down_until"] = time.monotonic() + SKIP_SECONDS
@@ -217,12 +265,16 @@ class Handler(BaseHTTPRequestHandler):
             "stream": stream,
         }
         t0 = time.monotonic()
+        seq = take_turn()
         try:
-            b, resp = open_upstream(body)
-        except urllib.error.HTTPError as e:
-            err = e.read()
-            log.warning("upstream %s: %s", e.code, err[:300])
-            self._reply(e.code, err)
+            b, resp, conn = open_upstream(body, seq)
+        except Superseded:
+            log.info("superseded after %.2fs", time.monotonic() - t0)
+            self.close_connection = True
+            return
+        except UpstreamError as e:
+            log.warning("upstream %s: %s", e.code, e.body[:300])
+            self._reply(e.code, e.body)
             return
         except Exception as e:
             self._reply(502, json.dumps({"error": str(e)}).encode())
@@ -230,6 +282,18 @@ class Handler(BaseHTTPRequestHandler):
         log.info("%s: prompt=%d->%d suffix=%d->%d chars, stop=%s, first byte %.2fs", b["name"],
                  len(req.get("prompt", "")), len(prefix), len(req.get("suffix", "")), len(suffix),
                  json.dumps(req.get("stop")), time.monotonic() - t0)
+        try:
+            self._relay(resp, stream)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # Copilot cancels requests while you keep typing
+        except (OSError, http.client.HTTPException, ValueError):
+            if CURRENT["seq"] == seq:
+                raise
+            # a newer request closed this one
+        finally:
+            end_turn(seq, conn)
+
+    def _relay(self, resp, stream):
         with resp:
             if not stream:
                 d = json.loads(resp.read())
