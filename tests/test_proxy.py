@@ -75,7 +75,8 @@ class EndToEndTest(unittest.TestCase):
         engine = ThreadingHTTPServer(("127.0.0.1", 0), FakeEngine)
         threading.Thread(target=engine.serve_forever, daemon=True).start()
         proxy.BACKENDS[:] = [{"name": "fake", "url": f"http://127.0.0.1:{engine.server_port}/v1/completions",
-                              "model": "m", "key": "", "connect_timeout": 1, "down_until": 0.0}]
+                              "model": "m", "key": "", "connect_timeout": 1, "mode": "fim",
+                              "max_tokens": proxy.MAX_TOKENS, "down_until": 0.0}]
         server = ThreadingHTTPServer(("127.0.0.1", 0), proxy.Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
