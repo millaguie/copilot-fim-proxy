@@ -219,6 +219,36 @@ real FIM doubles or triples that.
 On a laptop iGPU (Radeon 890M), Qwen2.5-Coder-1.5B gives about 0.6 s per keystroke and the 7B about
 2 s. The 1.5B is the fallback: fair in prose, good in code.
 
+### Longer gaps (December 2026)
+
+The table above fills 2-6 words. A second bench removed whole blocks: 65 real gaps from our own
+repositories (30 Python, 10 bash, 25 sentences of Spanish docs; 1-6 lines each), with 6000 characters
+before and 2000 after. A bigger model judged the 10 proposals of each gap blind: "acceptable" means the
+author would take it as is, "useful" that it needs a small fix.
+
+| Model | Python: useful | Bash: useful | Prose: useful | All: acceptable / useful |
+|---|---:|---:|---:|---:|
+| Qwen2.5-Coder-14B Q3_K_M | 79 % | 30 % | 17 % | 13 % / 48 % |
+| **Qwen2.5-Coder-7B Q4_K_M** | 66 % | 50 % | 22 % | 11 % / 47 % |
+| A large instruct model in chat mode | 52 % | 60 % | 26 % | 2 % / 44 % |
+| Granite 4.1-8B-Base + own FIM LoRA | 62 % | 40 % | 17 % | 10 % / 42 % |
+| Qwen2.5-Coder-3B | 66 % | 30 % | 17 % | 10 % / 42 % |
+| Mellum-4B-base | 52 % | 30 % | 4 % | 6 % / 31 % |
+| Seed-Coder-8B-Base | 45 % | 20 % | 13 % | 8 % / 29 % |
+| FIM-Mid-7B (TIGER-Lab) | 17 % | 0 % | 4 % | 6 % / 10 % |
+| IQuest-Coder-V1-7B-Base, StarCoder2-7B | ≤ 3 % | ≤ 10 % | ≤ 4 % | ≤ 3 % useful |
+
+- For blocks, Qwen2.5-Coder-7B is the best model that fits next to other models on a 16 GB GPU, in
+  code and in prose. No model fills a whole sentence of documentation well: those usually carry facts
+  (dates, addresses) that cannot be guessed.
+- **The client limits matter more than the model.** With `MAX_TOKENS=24` and 1500 / 400 characters of
+  context (sized for an iGPU) every model gave one short, weak line. On a GPU server use something like
+  `MAX_TOKENS=128` and `MAX_PREFIX_CHARS=12000` / `MAX_SUFFIX_CHARS=3000`: about 1.8 s per completion
+  on an RTX 4060 Ti with Qwen2.5-Coder-7B, and whole blocks.
+- A chat model rarely fits the gap exactly: it rewords instead of filling.
+- llama.cpp does not know Seed-Coder's FIM tokens (`<[fim-suffix]>…<[fim-prefix]>…<[fim-middle]>`);
+  build that prompt by hand.
+
 ## Loops
 
 Small base models repeat themselves until `max_tokens`. Two fixes, one on each side:
